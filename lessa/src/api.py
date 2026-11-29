@@ -1,91 +1,60 @@
+import base64
+import threading
+
 import cv2
-import numpy as np
 import joblib
-import requests
-import uvicorn
+import numpy as np
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
 
-from fastapi import FastAPI, UploadFile, File, HTTPException
-from fastapi.responses import JSONResponse
-from contextlib import asynccontextmanager
+import feedback
+import utils
+from config import MODELO, REFERENCIAS
 
-import utils as utils
+modelo = joblib.load(MODELO)
+refs = joblib.load(REFERENCIAS)
+CLASES = list(modelo.classes_)
 
-import feedback as feedback
+# static_image_mode=True: cada petición es una foto suelta, no un video
+detector = utils.mp_hands.Hands(static_image_mode=True, max_num_hands=2,
+                                model_complexity=0, min_detection_confidence=0.5)
+candado = threading.Lock()  # MediaPipe no se puede usar desde dos hilos a la vez
 
-# Variables globales para los modelos en memoria
-modelo_lessa = None
-referencias_lessa = None
+app = FastAPI(title="LESSA IA")
 
-SPRING_BOOT_URL = "http://localhost:8080/api/traducciones/esp32"
 
-def notificar_al_backend(letra: str, confianza: float):
-    """Envía silenciosamente el resultado a Java para que se guarde en Supabase"""
+class PrediccionRequest(BaseModel):
+    imagen: str  # JPEG o PNG en base64, sin el prefijo "data:image/...;base64,"
+    sena: str    # seña que eligió el usuario, ej. "A"
+
+
+@app.post("/predict")
+def predict(req: PrediccionRequest):
+    sena = req.sena.strip().upper()
+    if sena not in CLASES:
+        raise HTTPException(400, f"El modelo no conoce la seña '{sena}'")
+
     try:
-        payload = {"letra": letra, "confianza": confianza}
-        respuesta = requests.post(SPRING_BOOT_URL, json=payload, timeout=3)
-        if respuesta.status_code == 200:
-            print(f"[OK] Backend notificado: {letra} ({confianza}%)")
-        else:
-            print(f"[ERROR] El backend respondió con código {respuesta.status_code}")
-    except requests.exceptions.RequestException as e:
-        print(f"[ADVERTENCIA] No hay conexión con Spring Boot: {e}")
+        datos = np.frombuffer(base64.b64decode(req.imagen), np.uint8)
+    except ValueError:
+        raise HTTPException(400, "La imagen no es base64 válido")
+    img = cv2.imdecode(datos, cv2.IMREAD_COLOR)
+    if img is None:
+        raise HTTPException(400, "La imagen está corrupta o no es JPEG/PNG")
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    global modelo_lessa, referencias_lessa
-    print("Iniciando API... Cargando modelos de Machine Learning.")
-    try:
-        # TODO: Cargar aquí los archivos .joblib que genera tu script entrenamiento.py
-        modelo_lessa = joblib.load("modelos/lessa.joblib")
-        referencias_lessa = joblib.load("modelos/referencias.joblib")
-        print("Modelos cargados con éxito.")
-    except Exception as e:
-        print(f"Aviso: Modelos no encontrados. {e}")
-    
-    yield # La API se queda escuchando peticiones aquí
+    with candado:
+        vector, _ = utils.extraer(img, detector)
 
-app = FastAPI(title="LESSA API", version="1.0", lifespan=lifespan)
+    if vector is None:
+        return {"porcentaje": 0.0, "mano_detectada": False,
+                "logs": ["No se ve tu mano; acércala a la cámara"]}
 
-@app.post("/analizar-mano")
-async def analizar_mano(file: UploadFile = File(...)):
-    try:
-        # Convertir la foto del ESP32 a un formato que OpenCV entienda
-        image_bytes = await file.read()
-        nparr = np.frombuffer(image_bytes, np.uint8)
-        img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-        
-        if img is None:
-            raise HTTPException(status_code=400, detail="La imagen recibida está corrupta o vacía")
+    probs = modelo.predict_proba(np.array([vector]))[0]
+    porcentaje = round(float(probs[CLASES.index(sena)]) * 100, 1)
+    logs = feedback.generar_consejos(vector, refs[sena])
+    return {"porcentaje": porcentaje, "mano_detectada": True, "logs": logs}
 
-        # ---------------------------------------------------------
-        # TODO: LÓGICA DE MEDIA PIPE Y PREDICCIÓN
-        # 1. Extraer los 129 puntos usando utils.py
-        vector = utils.extraer_puntos(img)
-        
-        # 2. Hacer la predicción (Asegúrate de manejar el caso donde no haya manos)
-        prediccion = modelo_lessa.predict([vector])[0]
-        confianza = max(modelo_lessa.predict_proba([vector])[0])
-        
-        consejos = feedback.generar_consejos(vector, referencias_lessa, prediccion)
-
-        # Variables temporales (borrar cuando implementes la lógica de arriba)
-        #prediccion = "A"
-        #confianza = 0.98
-        #consejos = ["Acomoda mejor el pulgar"]
-
-        notificar_al_backend(prediccion, confianza)
-
-        # Responder al ESP32 (o al frontend si se requiere visualización directa)
-        return JSONResponse(content={
-            "status": "success",
-            "seña": prediccion,
-            "confianza": float(confianza),
-            "consejos": consejos
-        })
-
-    except Exception as e:
-        print(f"Error interno: {e}")
-        raise HTTPException(status_code=500, detail="Error al procesar la imagen en el servidor")
 
 if __name__ == "__main__":
+    import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=8000)
