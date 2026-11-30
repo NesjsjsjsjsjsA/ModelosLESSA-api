@@ -6,3 +6,5 @@ __pycache__/
 
 # Entorno virtual que crea uv
 .venv/
+
+.DS_STORE
