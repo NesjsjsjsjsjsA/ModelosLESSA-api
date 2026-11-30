@@ -3,12 +3,19 @@ from utils import angulos_mano, NOMBRES_DEDOS
 
 UMBRAL = 25  # grados de diferencia para avisar
 
+# Nombre que ve el usuario para cada bloque del vector.
+# MediaPipe etiqueta las manos suponiendo que la imagen viene en espejo (cámara selfie),
+# pero los cuadros llegan sin voltear (ver utils.extraer). Por eso el bloque "izq"
+# corresponde a la mano DERECHA del usuario y el bloque "der" a la IZQUIERDA.
+# Solo cambia el texto: el modelo y las referencias siguen usando la misma convención.
+LADOS = (("izq", 0, "derecha"), ("der", 63, "izquierda"))
+
 
 def generar_consejos(vector, ref):
     """Compara el vector del usuario con la referencia de la seña objetivo."""
     v = np.array(vector, dtype=float)
     consejos = []
-    for nombre, ini, lado in (("izq", 0, "izquierda"), ("der", 63, "derecha")):
+    for nombre, ini, lado in LADOS:
         bloque = v[ini:ini + 63]
         usa_mano = np.abs(bloque).sum() > 0
 
