@@ -1,6 +1,8 @@
 Nesto-feedback-ModelosLESSA-api.md
-__pycache__
 
+# Python
+__pycache__/
+*.pyc
 
-
-
+# Entorno virtual que crea uv
+.venv/
